@@ -157,6 +157,10 @@ export class PageHandler {
     for (const watcher of this._pendingEventWatchers)
       watcher.dispose();
     helper.removeListeners(this._eventListeners);
+    // Drop any registered stream buffers so they can't outlive
+    // the page target (CDP IO domain has the same lifecycle).
+    if (this._streams)
+      this._streams.clear();
   }
 
   _onVideoRecordingStarted() {
@@ -379,6 +383,76 @@ export class PageHandler {
     }
     const dataURL = canvas.toDataURL(mimeType, quality);
     return { data: dataURL.substring(dataURL.indexOf(',') + 1) };
+  }
+
+  // Streaming variant of Page.screenshot. Reuses the existing
+  // screenshot pipeline, decodes the resulting base64 image to a
+  // Uint8Array, registers it under a fresh stream handle, and
+  // returns the handle. Caller pages through the bytes via IO.read
+  // and frees the buffer with IO.close. The underlying buffer is
+  // also dropped on PageHandler.dispose() so streams cannot
+  // outlive their page target.
+  async ['Page.screenshotStream'](params) {
+    const { data } = await this['Page.screenshot'](params);
+    const binary = atob(data);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++)
+      bytes[i] = binary.charCodeAt(i);
+    if (!this._streams)
+      this._streams = new Map();
+    if (!this._nextStreamId)
+      this._nextStreamId = 1;
+    const handle = `stream-${this._pageTarget.id()}-${this._nextStreamId++}`;
+    this._streams.set(handle, { bytes, offset: 0 });
+    return { stream: handle };
+  }
+
+  // IO.read({handle, offset?, size?}) — paginate through a
+  // registered stream buffer. CDP-faithful: when `offset` is
+  // omitted the read continues from the previous read's end;
+  // when `size` is omitted (or larger than the cap) the server
+  // returns up to 1 MiB. Always base64-encoded — JSON over the
+  // Juggler pipe can't carry raw NUL bytes.
+  async ['IO.read']({ handle, offset, size }) {
+    if (!this._streams)
+      this._streams = new Map();
+    const stream = this._streams.get(handle);
+    if (!stream)
+      throw new Error(`Unknown stream handle: ${handle}`);
+
+    const start = (typeof offset === 'number') ? offset : stream.offset;
+    const cap = 1 * 1024 * 1024;
+    const requested = (typeof size === 'number' && size > 0) ? size : cap;
+    const actual = Math.min(requested, cap);
+    const end = Math.min(start + actual, stream.bytes.length);
+    const chunk = stream.bytes.subarray(start, end);
+    stream.offset = end;
+
+    // Uint8Array → base64. We can't use TextDecoder('latin1')
+    // here — per the WHATWG Encoding spec, "latin1" is an alias
+    // for "windows-1252", which remaps bytes 0x80..0x9F to higher
+    // Unicode code points (e.g. PNG's 0x89 magic byte → U+2030),
+    // and btoa rejects those. Build the byte string manually in
+    // 8 KiB chunks (the largest safe arg count for
+    // String.fromCharCode.apply across engines).
+    let bytestring = '';
+    const STRIDE = 8192;
+    for (let i = 0; i < chunk.length; i += STRIDE) {
+      const slice = chunk.subarray(i, Math.min(i + STRIDE, chunk.length));
+      bytestring += String.fromCharCode.apply(null, slice);
+    }
+    const data = btoa(bytestring);
+
+    return {
+      data,
+      base64Encoded: true,
+      eof: end >= stream.bytes.length,
+    };
+  }
+
+  async ['IO.close']({ handle }) {
+    if (this._streams)
+      this._streams.delete(handle);
   }
 
   async ['Page.getContentQuads'](options) {

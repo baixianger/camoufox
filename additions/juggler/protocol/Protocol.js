@@ -932,6 +932,24 @@ const Page = {
         data: t.String,
       }
     },
+    // Streaming variant of `screenshot`: params identical, but
+    // returns an opaque `stream` handle instead of inlining the
+    // base64-encoded image. Caller paginates via `IO.read({handle})`
+    // and frees the buffer with `IO.close({handle})`. Avoids
+    // single-allocation memory pressure on multi-megabyte captures
+    // (4K full-page, long-scroll, etc.) and bounds the maximum
+    // Juggler frame size.
+    'screenshotStream': {
+      params: {
+        mimeType: t.Enum(['image/png', 'image/jpeg']),
+        clip: pageTypes.Clip,
+        quality: t.Optional(t.Number),
+        omitDeviceScaleFactor: t.Optional(t.Boolean),
+      },
+      returns: {
+        stream: t.String,
+      }
+    },
     'getContentQuads': {
       params: {
         frameId: t.String,
@@ -1054,6 +1072,54 @@ const Accessibility = {
   }
 }
 
+// CDP-style stream surface for paginated reads of large binary
+// payloads. Mirrors the `IO` domain in Chrome DevTools Protocol
+// (chromedevtools.github.io/devtools-protocol/tot/IO/) — same
+// method names, same parameter/return shapes — so clients that
+// already speak CDP's IO domain need minimal protocol-translation
+// glue. Producer-side methods (currently `Page.screenshotStream`)
+// register byte buffers under opaque handles; callers page through
+// the bytes via `IO.read` and release the buffer via `IO.close`.
+// Stream handles are scoped to the page target — buffers are
+// auto-freed when the target is destroyed so they cannot leak
+// across page lifecycles.
+const IO = {
+  targets: ['page'],
+  types: {},
+  events: {},
+  methods: {
+    'read': {
+      params: {
+        handle: t.String,
+        // Seek to an absolute offset before reading. When omitted,
+        // the read continues from where the previous read on the
+        // same handle left off.
+        offset: t.Optional(t.Number),
+        // Maximum number of bytes to return in this chunk. The
+        // server caps at an implementation-defined limit (currently
+        // 1 MiB) when `size` is omitted or larger than the cap.
+        size: t.Optional(t.Number),
+      },
+      returns: {
+        // Always base64-encoded — the patch always serves binary
+        // (PNG / JPEG bytes today) and JSON over the Juggler pipe
+        // can't carry raw NUL bytes anyway. The flag matches CDP's
+        // shape so downstream clients have a single code path.
+        base64Encoded: t.Boolean,
+        data: t.String,
+        // True iff the chunk we just returned reaches the end of
+        // the registered buffer. Caller can stop reading.
+        eof: t.Boolean,
+      },
+    },
+    'close': {
+      params: {
+        handle: t.String,
+      },
+    },
+  },
+};
+
 export const protocol = {
-  domains: {Browser, Heap, Page, Runtime, Network, Accessibility},
+  domains: {Browser, Heap, Page, Runtime, Network, Accessibility, IO},
 };
